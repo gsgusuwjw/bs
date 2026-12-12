@@ -1,0 +1,1240 @@
+name: Build Bass Booster
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Gradle
+        uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: "8.9"
+
+      - name: Accept Android licenses
+        shell: bash
+        run: yes | sdkmanager --licenses > /dev/null || true
+
+      - name: Write Gradle files
+        run: |
+          mkdir -p app/src/main/java/com/example/bassapp app/src/main/aidl/com/example/bassapp
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "BassBooster"
+          include(":app")
+          EOF
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          kotlin.code.style=official
+          EOF
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.example.bassapp"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.example.bassapp"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 12
+                  versionName = "12.0"
+              }
+              buildFeatures {
+                  aidl = true
+              }
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                      signingConfig = signingConfigs.getByName("debug")
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+              lint {
+                  checkReleaseBuilds = false
+                  abortOnError = false
+              }
+          }
+          dependencies {
+              implementation("dev.rikka.shizuku:api:13.1.5")
+              implementation("dev.rikka.shizuku:provider:13.1.5")
+          }
+          EOF
+
+      - name: Write manifest and AIDL
+        run: |
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+              <uses-permission android:name="moe.shizuku.manager.permission.API_V23" />
+              <application
+                  android:label="Bass Booster"
+                  android:icon="@android:drawable/ic_media_play"
+                  android:theme="@android:style/Theme.Material.NoActionBar"
+                  android:allowBackup="false">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service
+                      android:name=".FxService"
+                      android:exported="false"
+                      android:foregroundServiceType="mediaPlayback" />
+                  <receiver android:name=".SessionReceiver" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.media.action.OPEN_AUDIO_EFFECT_CONTROL_SESSION" />
+                          <action android:name="android.media.action.CLOSE_AUDIO_EFFECT_CONTROL_SESSION" />
+                      </intent-filter>
+                  </receiver>
+                  <provider
+                      android:name="rikka.shizuku.ShizukuProvider"
+                      android:authorities="${applicationId}.shizuku"
+                      android:enabled="true"
+                      android:exported="true"
+                      android:multiprocess="false"
+                      android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/aidl/com/example/bassapp/IShell.aidl <<'EOF'
+          package com.example.bassapp;
+
+          interface IShell {
+              void destroy() = 16777114;
+              String sessions() = 2;
+          }
+          EOF
+
+      - name: Write Shizuku code
+        run: |
+          cat > app/src/main/java/com/example/bassapp/ShellService.kt <<'EOF'
+          package com.example.bassapp
+
+          import kotlin.system.exitProcess
+
+          class ShellService : IShell.Stub() {
+
+              override fun destroy() {
+                  exitProcess(0)
+              }
+
+              private fun run(cmd: String): String {
+                  return try {
+                      val p = ProcessBuilder("sh", "-c", cmd).redirectErrorStream(true).start()
+                      val out = p.inputStream.bufferedReader().readText()
+                      p.waitFor()
+                      out
+                  } catch (t: Throwable) {
+                      ""
+                  }
+              }
+
+              override fun sessions(): String {
+                  var started = 0
+                  val ids = LinkedHashSet<Int>()
+                  try {
+                      val text = run("dumpsys audio")
+                      val re = Regex("session[ _]?(?:id)?\\W{0,3}(\\d+)", RegexOption.IGNORE_CASE)
+                      for (line in text.lineSequence()) {
+                          if (!line.contains("AudioPlaybackConfiguration")) continue
+                          if (!line.contains("state:started")) continue
+                          started++
+                          val id = re.find(line)?.groupValues?.get(1)?.toIntOrNull()
+                          if (id != null && id > 0) ids.add(id)
+                      }
+                  } catch (t: Throwable) {
+                  }
+                  return started.toString() + "|" + ids.joinToString(",")
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/example/bassapp/Sz.kt <<'EOF'
+          package com.example.bassapp
+
+          import android.content.ComponentName
+          import android.content.Context
+          import android.content.ServiceConnection
+          import android.content.pm.PackageManager
+          import android.os.IBinder
+          import rikka.shizuku.Shizuku
+
+          object Sz {
+              @Volatile var shell: IShell? = null
+              @Volatile var state = "Shizuku: tap Connect Shizuku"
+              @Volatile private var bound = false
+              @Volatile private var inited = false
+              private var pkg = ""
+
+              private val conn = object : ServiceConnection {
+                  override fun onServiceConnected(name: ComponentName?, b: IBinder?) {
+                      val s = if (b != null && b.pingBinder()) IShell.Stub.asInterface(b) else null
+                      shell = s
+                      state = if (s != null) "Shizuku: connected" else "Shizuku: helper service failed to start"
+                      if (s != null) Engine.requestEnsure()
+                  }
+
+                  override fun onServiceDisconnected(name: ComponentName?) {
+                      shell = null
+                      bound = false
+                      state = "Shizuku: helper disconnected. Tap Connect Shizuku."
+                  }
+              }
+
+              private val recv = Shizuku.OnBinderReceivedListener { connect() }
+
+              private val dead = Shizuku.OnBinderDeadListener {
+                  shell = null
+                  bound = false
+                  state = "Shizuku stopped. Start it again, then tap Connect Shizuku."
+              }
+
+              private val perm = Shizuku.OnRequestPermissionResultListener { _, result ->
+                  if (result == PackageManager.PERMISSION_GRANTED) {
+                      connect()
+                  } else {
+                      state = "Shizuku: permission denied. Tap Connect Shizuku and allow it."
+                  }
+              }
+
+              private fun args(): Shizuku.UserServiceArgs {
+                  return Shizuku.UserServiceArgs(ComponentName(pkg, ShellService::class.java.name))
+                      .daemon(false)
+                      .processNameSuffix("sh")
+                      .debuggable(false)
+                      .version(12)
+              }
+
+              fun init(c: Context) {
+                  if (inited) return
+                  inited = true
+                  pkg = c.packageName
+                  try {
+                      Shizuku.addBinderReceivedListenerSticky(recv)
+                      Shizuku.addBinderDeadListener(dead)
+                      Shizuku.addRequestPermissionResultListener(perm)
+                  } catch (t: Throwable) {
+                      state = "Shizuku error: " + t.javaClass.simpleName
+                  }
+              }
+
+              fun retry() {
+                  bound = false
+                  connect()
+              }
+
+              fun connect() {
+                  try {
+                      if (!Shizuku.pingBinder()) {
+                          state = "Shizuku is not running. Start it in the Shizuku app, then tap Connect Shizuku."
+                          return
+                      }
+                      if (Shizuku.isPreV11()) {
+                          state = "Shizuku is too old. Update it."
+                          return
+                      }
+                      if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
+                          state = "Shizuku: waiting for you to allow this app..."
+                          Shizuku.requestPermission(77)
+                          return
+                      }
+                      if (shell != null) {
+                          state = "Shizuku: connected"
+                          return
+                      }
+                      if (!bound) {
+                          bound = true
+                          state = "Shizuku: starting helper..."
+                          Shizuku.bindUserService(args(), conn)
+                      }
+                  } catch (t: Throwable) {
+                      bound = false
+                      state = "Shizuku error: " + t.javaClass.simpleName + " " + t.message
+                  }
+              }
+          }
+          EOF
+
+```
+
+## Part 2 (paste directly under Part 1)
+
+```yaml
+      - name: Write Chain
+        run: |
+          cat > app/src/main/java/com/example/bassapp/Chain.kt <<'EOF'
+          package com.example.bassapp
+
+          import android.media.audiofx.AudioEffect
+          import android.media.audiofx.BassBoost
+          import android.media.audiofx.Equalizer
+          import android.media.audiofx.LoudnessEnhancer
+          import android.media.audiofx.Virtualizer
+          import android.os.SystemClock
+
+          class Chain(private val sid: Int) {
+              private var bb: BassBoost? = null
+              private var le: LoudnessEnhancer? = null
+              private var eq: Equalizer? = null
+              private var vz: Virtualizer? = null
+
+              @Volatile private var dirty = false
+              private var lBb = -1
+              private var lLe = Int.MIN_VALUE
+              private var lVz = -1
+              private var lEq: IntArray? = null
+              private var bandHz: IntArray? = null
+              private var lo = 0
+              private var hi = 0
+              private var noRetry = 0L
+
+              private fun alive(e: AudioEffect?): Boolean {
+                  return try {
+                      e != null && e.hasControl()
+                  } catch (t: Throwable) {
+                      false
+                  }
+              }
+
+              private fun kill(e: AudioEffect?) {
+                  try {
+                      e?.release()
+                  } catch (t: Throwable) {
+                  }
+              }
+
+              private fun watch(e: AudioEffect) {
+                  e.setControlStatusListener { _, granted -> if (!granted) dirty = true }
+                  e.setEnableStatusListener { _, enabled -> if (!enabled) dirty = true }
+              }
+
+              private fun <T : AudioEffect> make(f: () -> T): T? {
+                  val now = SystemClock.elapsedRealtime()
+                  if (now < noRetry) return null
+                  return try {
+                      f()
+                  } catch (t: Throwable) {
+                      noRetry = now + 3000
+                      null
+                  }
+              }
+
+              fun names(): List<String> {
+                  val r = ArrayList<String>()
+                  if (bb != null) r.add("Bass")
+                  if (le != null) r.add("Loudness")
+                  if (eq != null) r.add("EQ")
+                  if (vz != null) r.add("Surround")
+                  return r
+              }
+
+              fun release() {
+                  kill(bb); kill(le); kill(eq); kill(vz)
+                  bb = null; le = null; eq = null; vz = null
+                  lBb = -1; lLe = Int.MIN_VALUE; lVz = -1; lEq = null
+              }
+
+              fun apply(s: Snap) {
+                  if (dirty) {
+                      dirty = false
+                      lBb = -1; lLe = Int.MIN_VALUE; lVz = -1; lEq = null
+                  }
+
+                  // ---------- loudness / volume ----------
+                  var g = if (s.vol < 100) {
+                      (2000.0 * Math.log10(maxOf(s.vol, 1) / 100.0)).toInt()
+                  } else {
+                      (s.vol - 100) * 15
+                  }
+                  if (s.fd) g += s.drive * 65
+                  if (s.sd) g += s.drive * 35
+                  if (s.loud) g += 800
+                  g = g.coerceIn(-9000, 12000)
+
+                  if (g != 0) {
+                      if (!alive(le)) {
+                          kill(le)
+                          le = make { LoudnessEnhancer(sid) }?.also { watch(it) }
+                          lLe = Int.MIN_VALUE
+                      }
+                      val l = le
+                      if (l != null && g != lLe) {
+                          try {
+                              l.setTargetGain(g)
+                              l.setEnabled(true)
+                              lLe = g
+                          } catch (t: Throwable) {
+                              kill(l); le = null
+                          }
+                      }
+                  } else if (le != null) {
+                      kill(le); le = null; lLe = Int.MIN_VALUE
+                  }
+
+                  // ---------- bass ----------
+                  val bs = if (s.fd || s.sd) 1000 else if (s.bass) 700 else 0
+                  if (bs > 0) {
+                      if (!alive(bb)) {
+                          kill(bb)
+                          bb = make { BassBoost(1000, sid) }?.also { watch(it) }
+                          lBb = -1
+                      }
+                      val b = bb
+                      if (b != null && bs != lBb) {
+                          try {
+                              if (b.getStrengthSupported()) b.setStrength(bs.toShort())
+                              b.setEnabled(true)
+                              lBb = bs
+                          } catch (t: Throwable) {
+                              kill(b); bb = null
+                          }
+                      }
+                  } else if (bb != null) {
+                      kill(bb); bb = null; lBb = -1
+                  }
+
+                  // ---------- equalizer ----------
+                  val needEq = s.fd || s.sd || s.bass || s.treble || s.vocal
+                  if (needEq) {
+                      if (!alive(eq)) {
+                          kill(eq)
+                          eq = make { Equalizer(1000, sid) }?.also { watch(it) }
+                          lEq = null
+                          bandHz = null
+                      }
+                      val e = eq
+                      if (e != null) {
+                          try {
+                              val f: IntArray = bandHz ?: run {
+                                  val n = e.getNumberOfBands().toInt()
+                                  val a = IntArray(n) { i -> e.getCenterFreq(i.toShort()) / 1000 }
+                                  val r = e.getBandLevelRange()
+                                  lo = r[0].toInt()
+                                  hi = r[1].toInt()
+                                  bandHz = a
+                                  a
+                              }
+                              val amt = 75 + s.drive / 4
+                              val lv = IntArray(f.size)
+                              for (i in f.indices) {
+                                  val fq = f[i]
+                                  var l = 0
+                                  if (s.fd) {
+                                      val base = when {
+                                          fq < 250 -> hi
+                                          fq < 1000 -> hi * 8 / 10
+                                          fq < 5000 -> hi
+                                          else -> hi * 7 / 10
+                                      }
+                                      l += base * amt / 100
+                                  }
+                                  if (s.sd) l += hi
+                                  if (s.bass && fq < 250) l += hi / 2
+                                  if (s.treble && fq > 4000) l += hi * 2 / 3
+                                  if (s.vocal && fq in 1000..4000) l += hi / 2
+                                  lv[i] = l.coerceIn(lo, hi)
+                              }
+                              val prev = lEq
+                              for (i in f.indices) {
+                                  if (prev == null || prev[i] != lv[i]) {
+                                      e.setBandLevel(i.toShort(), lv[i].toShort())
+                                  }
+                              }
+                              if (prev == null) e.setEnabled(true)
+                              lEq = lv
+                          } catch (t: Throwable) {
+                              kill(e); eq = null; lEq = null
+                          }
+                      }
+                  } else if (eq != null) {
+                      kill(eq); eq = null; lEq = null
+                  }
+
+                  // ---------- surround ----------
+                  if (s.surround) {
+                      if (!alive(vz)) {
+                          kill(vz)
+                          vz = make { Virtualizer(1000, sid) }?.also { watch(it) }
+                          lVz = -1
+                      }
+                      val v = vz
+                      if (v != null && lVz != 1000) {
+                          try {
+                              if (v.getStrengthSupported()) v.setStrength(1000.toShort())
+                              v.setEnabled(true)
+                              lVz = 1000
+                          } catch (t: Throwable) {
+                              kill(v); vz = null
+                          }
+                      }
+                  } else if (vz != null) {
+                      kill(vz); vz = null; lVz = -1
+                  }
+              }
+          }
+          EOF
+
+      - name: Write Engine
+        run: |
+          cat > app/src/main/java/com/example/bassapp/Engine.kt <<'EOF'
+          package com.example.bassapp
+
+          import android.content.Context
+          import android.content.SharedPreferences
+          import android.os.Handler
+          import android.os.HandlerThread
+          import android.os.Process
+          import java.util.concurrent.atomic.AtomicBoolean
+
+          data class Snap(
+              val vol: Int = 100,
+              val drive: Int = 70,
+              val bass: Boolean = false,
+              val fd: Boolean = false,
+              val sd: Boolean = false,
+              val treble: Boolean = false,
+              val vocal: Boolean = false,
+              val surround: Boolean = false,
+              val loud: Boolean = false,
+              val compat: Boolean = false
+          )
+
+          object Engine {
+              @Volatile var snap = Snap()
+              @Volatile var running = false
+              @Volatile var wantOn = false
+              @Volatile var status = "Engine off. Tap Start Engine."
+              @Volatile private var shizukuIds: Set<Int> = emptySet()
+              @Volatile private var started = 0
+              @Volatile private var inited = false
+
+              private lateinit var prefs: SharedPreferences
+              private val known = LinkedHashSet<Int>()
+              private val chains = HashMap<Int, Chain>()
+              private val ht = HandlerThread("bb-fx", Process.THREAD_PRIORITY_BACKGROUND).apply { start() }
+              private val h = Handler(ht.looper)
+              private val applyFlag = AtomicBoolean(false)
+
+              private val applyR = Runnable {
+                  applyFlag.set(false)
+                  sync()
+              }
+              private val ensureR = Runnable { rescan() }
+              private val persistR = Runnable { save() }
+              private val wd = object : Runnable {
+                  override fun run() {
+                      if (!running) return
+                      rescan()
+                      h.postDelayed(this, if (Sz.shell != null) 4000L else 8000L)
+                  }
+              }
+
+              fun init(c: Context) {
+                  if (inited) return
+                  synchronized(this) {
+                      if (inited) return
+                      prefs = c.getSharedPreferences("bb", 0)
+                      val p = prefs
+                      snap = Snap(
+                          p.getInt("vol", 100), p.getInt("drive", 70),
+                          p.getBoolean("bass", false), p.getBoolean("fd", false),
+                          p.getBoolean("sd", false), p.getBoolean("treble", false),
+                          p.getBoolean("vocal", false), p.getBoolean("surround", false),
+                          p.getBoolean("loud", false), p.getBoolean("compat", false)
+                      )
+                      wantOn = p.getBoolean("on", false)
+                      inited = true
+                  }
+              }
+
+              private fun save() {
+                  val s = snap
+                  prefs.edit()
+                      .putInt("vol", s.vol).putInt("drive", s.drive)
+                      .putBoolean("bass", s.bass).putBoolean("fd", s.fd)
+                      .putBoolean("sd", s.sd).putBoolean("treble", s.treble)
+                      .putBoolean("vocal", s.vocal).putBoolean("surround", s.surround)
+                      .putBoolean("loud", s.loud).putBoolean("compat", s.compat)
+                      .putBoolean("on", wantOn)
+                      .apply()
+              }
+
+              private fun persistSoon() {
+                  h.removeCallbacks(persistR)
+                  h.postDelayed(persistR, 800)
+              }
+
+              fun update(f: (Snap) -> Snap) {
+                  snap = f(snap)
+                  persistSoon()
+                  requestApply()
+              }
+
+              fun setOn(b: Boolean) {
+                  wantOn = b
+                  persistSoon()
+              }
+
+              fun start() {
+                  wantOn = true
+                  persistSoon()
+                  running = true
+                  h.removeCallbacks(wd)
+                  h.post(wd)
+              }
+
+              fun stop() {
+                  running = false
+                  h.removeCallbacks(wd)
+                  h.post {
+                      for (c in chains.values) c.release()
+                      chains.clear()
+                      status = "Engine off. Tap Start Engine."
+                  }
+              }
+
+              fun requestApply() {
+                  if (applyFlag.compareAndSet(false, true)) h.postDelayed(applyR, 40)
+              }
+
+              fun requestEnsure() {
+                  h.removeCallbacks(ensureR)
+                  h.postDelayed(ensureR, 250)
+                  h.postDelayed(ensureR, 1500)
+              }
+
+              fun requestRebuild() {
+                  h.post {
+                      for (c in chains.values) c.release()
+                      chains.clear()
+                      sync()
+                  }
+              }
+
+              fun onSession(open: Boolean, sid: Int) {
+                  if (sid <= 0) return
+                  synchronized(known) {
+                      if (open) {
+                          known.remove(sid)
+                          known.add(sid)
+                          while (known.size > 16) known.remove(known.first())
+                      } else {
+                          known.remove(sid)
+                      }
+                  }
+                  if (open) {
+                      requestEnsure()
+                  } else {
+                      h.post { chains.remove(sid)?.release() }
+                  }
+              }
+
+              private fun scanShizuku() {
+                  val sh = Sz.shell ?: return
+                  val r = try {
+                      sh.sessions()
+                  } catch (t: Throwable) {
+                      null
+                  } ?: return
+                  val parts = r.split("|")
+                  started = parts[0].toIntOrNull() ?: 0
+                  shizukuIds = parts.getOrNull(1)
+                      ?.split(",")
+                      ?.mapNotNull { it.toIntOrNull() }
+                      ?.filter { it > 0 }
+                      ?.toSet() ?: emptySet()
+              }
+
+              private fun rescan() {
+                  if (!running) return
+                  scanShizuku()
+                  sync()
+              }
+
+              private fun wanted(): Set<Int> {
+                  val k = synchronized(known) { known.toSet() }
+                  return when {
+                      snap.compat -> k
+                      Sz.shell != null -> shizukuIds + k
+                      else -> setOf(0)
+                  }
+              }
+
+              private fun sync() {
+                  if (!running) return
+                  val want = wanted()
+                  val iter = chains.entries.iterator()
+                  while (iter.hasNext()) {
+                      val e = iter.next()
+                      if (e.key !in want) {
+                          e.value.release()
+                          iter.remove()
+                      }
+                  }
+                  for (sid in want) {
+                      if (!chains.containsKey(sid)) chains[sid] = Chain(sid)
+                  }
+                  val s = snap
+                  for (c in chains.values) c.apply(s)
+                  updateStatus()
+              }
+
+              private fun updateStatus() {
+                  val s = snap
+                  if (!running) {
+                      status = "Engine off. Tap Start Engine."
+                      return
+                  }
+                  val any = s.vol != 100 || s.bass || s.fd || s.sd || s.treble || s.vocal || s.surround || s.loud
+                  val active = chains.values.filter { it.names().isNotEmpty() }
+                  val names = active.flatMap { it.names() }.distinct().joinToString(", ")
+                  val shell = Sz.shell != null
+                  status = when {
+                      !any -> "Engine on. No effects selected."
+                      s.compat -> {
+                          if (chains.isEmpty()) "Compatibility mode: waiting for an app to announce its audio session."
+                          else if (active.isEmpty()) "Compatibility mode: Android refused to attach effects."
+                          else "Compatibility: boosting " + active.size + " app session(s): " + names
+                      }
+                      shell -> {
+                          if (chains.isEmpty() && started == 0) "Shizuku connected. Waiting for audio to play..."
+                          else if (chains.isEmpty()) "Audio is playing but the session IDs could not be read on this Android version."
+                          else if (active.isEmpty()) "Found " + chains.size + " session(s) but Android refused to attach effects."
+                          else "Shizuku: boosting " + active.size + " audio session(s): " + names
+                      }
+                      else -> {
+                          if (active.isEmpty()) "Global mode: Android refused the global effect. Connect Shizuku."
+                          else "Global mode (session 0): " + names + ". Connect Shizuku for per-app boosting."
+                      }
+                  }
+              }
+          }
+          EOF
+
+```
+
+## Part 3 (paste last, directly under Part 2)
+
+```yaml
+      - name: Write service and receiver
+        run: |
+          cat > app/src/main/java/com/example/bassapp/Fx.kt <<'EOF'
+          package com.example.bassapp
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+          import android.content.IntentFilter
+          import android.content.pm.ServiceInfo
+          import android.media.AudioDeviceCallback
+          import android.media.AudioDeviceInfo
+          import android.media.AudioManager
+          import android.media.AudioPlaybackConfiguration
+          import android.media.audiofx.AudioEffect
+          import android.os.Build
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+
+          class SessionReceiver : BroadcastReceiver() {
+              override fun onReceive(c: Context, i: Intent) {
+                  Engine.init(c.applicationContext)
+                  val sid = i.getIntExtra(AudioEffect.EXTRA_AUDIO_SESSION, -1)
+                  Engine.onSession(i.action == AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION, sid)
+              }
+          }
+
+          class FxService : Service() {
+              companion object {
+                  private const val CH = "bb_engine"
+
+                  fun start(c: Context) {
+                      val i = Intent(c, FxService::class.java)
+                      if (Build.VERSION.SDK_INT >= 26) c.startForegroundService(i) else c.startService(i)
+                  }
+
+                  fun stop(c: Context) {
+                      c.stopService(Intent(c, FxService::class.java))
+                  }
+              }
+
+              private var reg = false
+              private val rx = SessionReceiver()
+              private var pcb: Any? = null
+              private var dcb: AudioDeviceCallback? = null
+
+              override fun onBind(i: Intent?): IBinder? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  Engine.init(applicationContext)
+                  Sz.init(applicationContext)
+              }
+
+              override fun onStartCommand(i: Intent?, flags: Int, startId: Int): Int {
+                  goForeground()
+                  Engine.start()
+                  register()
+                  return START_STICKY
+              }
+
+              private fun goForeground() {
+                  try {
+                      val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                      if (Build.VERSION.SDK_INT >= 26) {
+                          nm.createNotificationChannel(NotificationChannel(CH, "Engine", NotificationManager.IMPORTANCE_LOW))
+                      }
+                      val pi = PendingIntent.getActivity(
+                          this, 0, Intent(this, MainActivity::class.java),
+                          PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                      )
+                      val nb = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, CH) else Notification.Builder(this)
+                      nb.setSmallIcon(android.R.drawable.ic_media_play)
+                          .setContentTitle("Bass Booster is running")
+                          .setContentText("Tap to open")
+                          .setContentIntent(pi)
+                          .setOngoing(true)
+                      val n = nb.build()
+                      if (Build.VERSION.SDK_INT >= 29) {
+                          startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+                      } else {
+                          startForeground(1, n)
+                      }
+                  } catch (t: Throwable) {
+                  }
+              }
+
+              private fun register() {
+                  if (reg) return
+                  reg = true
+                  try {
+                      val f = IntentFilter()
+                      f.addAction(AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION)
+                      f.addAction(AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION)
+                      if (Build.VERSION.SDK_INT >= 33) {
+                          registerReceiver(rx, f, Context.RECEIVER_EXPORTED)
+                      } else {
+                          registerReceiver(rx, f)
+                      }
+                  } catch (t: Throwable) {
+                  }
+                  try {
+                      val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                      val mh = Handler(Looper.getMainLooper())
+                      if (Build.VERSION.SDK_INT >= 26) {
+                          val cb = object : AudioManager.AudioPlaybackCallback() {
+                              override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>?) {
+                                  Engine.requestEnsure()
+                              }
+                          }
+                          pcb = cb
+                          am.registerAudioPlaybackCallback(cb, mh)
+                      }
+                      val dc = object : AudioDeviceCallback() {
+                          override fun onAudioDevicesAdded(added: Array<out AudioDeviceInfo>?) {
+                              Engine.requestRebuild()
+                          }
+
+                          override fun onAudioDevicesRemoved(removed: Array<out AudioDeviceInfo>?) {
+                              Engine.requestRebuild()
+                          }
+                      }
+                      dcb = dc
+                      am.registerAudioDeviceCallback(dc, mh)
+                  } catch (t: Throwable) {
+                  }
+              }
+
+              override fun onDestroy() {
+                  try {
+                      unregisterReceiver(rx)
+                  } catch (t: Throwable) {
+                  }
+                  try {
+                      val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                      if (Build.VERSION.SDK_INT >= 26) {
+                          val cb = pcb as? AudioManager.AudioPlaybackCallback
+                          if (cb != null) am.unregisterAudioPlaybackCallback(cb)
+                      }
+                      val dc = dcb
+                      if (dc != null) am.unregisterAudioDeviceCallback(dc)
+                  } catch (t: Throwable) {
+                  }
+                  reg = false
+                  Engine.stop()
+                  super.onDestroy()
+              }
+          }
+          EOF
+
+      - name: Write MainActivity
+        run: |
+          cat > app/src/main/java/com/example/bassapp/MainActivity.kt <<'EOF'
+          package com.example.bassapp
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.content.res.ColorStateList
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.os.PowerManager
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.view.View
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.SeekBar
+          import android.widget.Switch
+          import android.widget.TextView
+
+          class MainActivity : Activity() {
+              private val ui = Handler(Looper.getMainLooper())
+              private lateinit var engStatus: TextView
+              private lateinit var engBtn: Button
+              private lateinit var szStatus: TextView
+              private lateinit var volLbl: TextView
+              private lateinit var drvLbl: TextView
+              private lateinit var battTxt: TextView
+              private val tiles = LinkedHashMap<String, TextView>()
+              private val W = Color.WHITE
+              private val K = Color.BLACK
+              private val G = 0xFF999999.toInt()
+
+              private val labels = listOf(
+                  "bass" to "Bass Boost",
+                  "fd" to "Full Distort",
+                  "sd" to "Sonic Destructor",
+                  "treble" to "Treble Boost",
+                  "vocal" to "Vocal Boost",
+                  "surround" to "3D Surround",
+                  "loud" to "Loud Mode"
+              )
+
+              private fun isOn(k: String, s: Snap): Boolean = when (k) {
+                  "bass" -> s.bass
+                  "fd" -> s.fd
+                  "sd" -> s.sd
+                  "treble" -> s.treble
+                  "vocal" -> s.vocal
+                  "surround" -> s.surround
+                  else -> s.loud
+              }
+
+              private fun flip(k: String, s: Snap): Snap = when (k) {
+                  "bass" -> s.copy(bass = !s.bass)
+                  "fd" -> s.copy(fd = !s.fd, sd = if (!s.fd) false else s.sd)
+                  "sd" -> s.copy(sd = !s.sd, fd = if (!s.sd) false else s.fd)
+                  "treble" -> s.copy(treble = !s.treble)
+                  "vocal" -> s.copy(vocal = !s.vocal)
+                  "surround" -> s.copy(surround = !s.surround)
+                  else -> s.copy(loud = !s.loud)
+              }
+
+              private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+              private fun box(fill: Int, stroke: Int, r: Int = 14): GradientDrawable {
+                  val d = GradientDrawable()
+                  d.setColor(fill)
+                  d.cornerRadius = dp(r).toFloat()
+                  d.setStroke(dp(1), stroke)
+                  return d
+              }
+
+              private fun tv(t: String, size: Float, bold: Boolean = false, color: Int = Color.WHITE): TextView {
+                  val v = TextView(this)
+                  v.text = t
+                  v.textSize = size
+                  v.setTextColor(color)
+                  if (bold) v.typeface = Typeface.DEFAULT_BOLD
+                  return v
+              }
+
+              private fun lp(top: Int = 0): LinearLayout.LayoutParams {
+                  val p = LinearLayout.LayoutParams(-1, -2)
+                  p.topMargin = dp(top)
+                  return p
+              }
+
+              private fun card(root: LinearLayout, title: String): LinearLayout {
+                  val c = LinearLayout(this)
+                  c.orientation = LinearLayout.VERTICAL
+                  c.setPadding(dp(16), dp(14), dp(16), dp(16))
+                  c.background = box(K, 0xFF444444.toInt())
+                  c.addView(tv(title.uppercase(), 12f, true, G))
+                  root.addView(c, lp(12))
+                  return c
+              }
+
+              private fun btn(t: String, onClick: () -> Unit): Button {
+                  val b = Button(this)
+                  b.text = t
+                  b.isAllCaps = false
+                  b.setTextColor(K)
+                  b.background = box(W, W, 12)
+                  b.setOnClickListener { onClick() }
+                  return b
+              }
+
+              private fun seek(max: Int, value: Int, onChange: (Int) -> Unit): SeekBar {
+                  val s = SeekBar(this)
+                  s.max = max
+                  s.progress = value
+                  s.progressTintList = ColorStateList.valueOf(W)
+                  s.thumbTintList = ColorStateList.valueOf(W)
+                  s.progressBackgroundTintList = ColorStateList.valueOf(0xFF555555.toInt())
+                  s.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                      override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                          if (fromUser) onChange(p)
+                      }
+
+                      override fun onStartTrackingTouch(sb: SeekBar?) {}
+                      override fun onStopTrackingTouch(sb: SeekBar?) {}
+                  })
+                  return s
+              }
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  Engine.init(applicationContext)
+                  Sz.init(applicationContext)
+                  window.statusBarColor = K
+                  window.navigationBarColor = K
+
+                  val sv = ScrollView(this)
+                  sv.setBackgroundColor(K)
+                  val root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.setPadding(dp(16), dp(28), dp(16), dp(32))
+                  sv.addView(root)
+
+                  root.addView(tv("BASS BOOSTER", 26f, true))
+
+                  val eng = card(root, "Engine")
+                  engStatus = tv("", 14f)
+                  eng.addView(engStatus, lp(8))
+                  engBtn = btn("Start Engine") {
+                      if (Engine.running) {
+                          Engine.setOn(false)
+                          FxService.stop(this)
+                      } else {
+                          FxService.start(this)
+                      }
+                      ui.postDelayed({ refresh() }, 400)
+                  }
+                  eng.addView(engBtn, lp(10))
+
+                  val sz = card(root, "Shizuku")
+                  szStatus = tv("", 14f)
+                  sz.addView(szStatus, lp(8))
+                  sz.addView(btn("Connect Shizuku") {
+                      Sz.retry()
+                      ui.postDelayed({ refresh() }, 400)
+                  }, lp(10))
+
+                  val vol = card(root, "Volume")
+                  volLbl = tv("", 16f, true)
+                  vol.addView(volLbl, lp(6))
+                  vol.addView(seek(200, Engine.snap.vol) { p ->
+                      Engine.update { it.copy(vol = p) }
+                      volLbl.text = "Volume: " + p + "%"
+                  }, lp(6))
+
+                  val drv = card(root, "Destruction")
+                  drvLbl = tv("", 16f, true)
+                  drv.addView(drvLbl, lp(6))
+                  drv.addView(seek(100, Engine.snap.drive) { p ->
+                      Engine.update { it.copy(drive = p) }
+                      drvLbl.text = "Destruction: " + p + "%"
+                  }, lp(6))
+
+                  val grid = card(root, "Sound effects")
+                  val rows = (0 until (labels.size + 1) / 2).map {
+                      val r = LinearLayout(this)
+                      r.orientation = LinearLayout.HORIZONTAL
+                      grid.addView(r, lp(10))
+                      r
+                  }
+                  for ((i, pair) in labels.withIndex()) {
+                      val key = pair.first
+                      val t = tv(pair.second, 14f, true)
+                      t.gravity = Gravity.CENTER
+                      t.setPadding(dp(8), dp(16), dp(8), dp(16))
+                      t.setOnClickListener {
+                          Engine.update { s -> flip(key, s) }
+                          styleTiles()
+                      }
+                      val p = LinearLayout.LayoutParams(0, -2, 1f)
+                      if (i % 2 == 0) p.rightMargin = dp(5) else p.leftMargin = dp(5)
+                      rows[i / 2].addView(t, p)
+                      tiles[key] = t
+                  }
+                  if (labels.size % 2 == 1) {
+                      val p = LinearLayout.LayoutParams(0, 1, 1f)
+                      p.leftMargin = dp(5)
+                      rows[rows.size - 1].addView(View(this), p)
+                  }
+
+                  val cmp = card(root, "Compatibility")
+                  val sw = Switch(this)
+                  sw.text = "Only boost apps that announce their session"
+                  sw.setTextColor(W)
+                  sw.isChecked = Engine.snap.compat
+                  sw.setOnCheckedChangeListener { _, c -> Engine.update { it.copy(compat = c) } }
+                  cmp.addView(sw, lp(8))
+
+                  val kp = card(root, "Keep alive")
+                  battTxt = tv("", 14f)
+                  kp.addView(battTxt, lp(8))
+                  kp.addView(btn("Allow background") {
+                      try {
+                          startActivity(
+                              Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + packageName))
+                          )
+                      } catch (t: Throwable) {
+                          try {
+                              startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                          } catch (t2: Throwable) {
+                          }
+                      }
+                  }, lp(10))
+
+                  setContentView(sv)
+
+                  if (Build.VERSION.SDK_INT >= 33 &&
+                      checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                  ) {
+                      requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+                  }
+                  if (Engine.wantOn && !Engine.running) FxService.start(this)
+              }
+
+              private fun styleTiles() {
+                  val s = Engine.snap
+                  for ((k, t) in tiles) {
+                      val on = isOn(k, s)
+                      t.background = box(if (on) W else K, W)
+                      t.setTextColor(if (on) K else W)
+                  }
+              }
+
+              private fun refresh() {
+                  val s = Engine.snap
+                  engStatus.text = Engine.status
+                  engBtn.text = if (Engine.running) "Stop Engine" else "Start Engine"
+                  szStatus.text = Sz.state
+                  volLbl.text = "Volume: " + s.vol + "%"
+                  drvLbl.text = "Destruction: " + s.drive + "%"
+                  val ignoring = try {
+                      (getSystemService(POWER_SERVICE) as PowerManager).isIgnoringBatteryOptimizations(packageName)
+                  } catch (t: Throwable) {
+                      false
+                  }
+                  battTxt.text = if (ignoring) "Background use allowed." else "Allow background use so Android does not stop the engine."
+              }
+
+              private val tick = object : Runnable {
+                  override fun run() {
+                      refresh()
+                      ui.postDelayed(this, 1000)
+                  }
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  styleTiles()
+                  ui.post(tick)
+              }
+
+              override fun onPause() {
+                  ui.removeCallbacks(tick)
+                  super.onPause()
+              }
+          }
+          EOF
+
+      - name: Build APK
+        shell: bash
+        run: |
+          set -o pipefail
+          gradle assembleRelease --no-daemon --console=plain 2>&1 | tee build.log
+
+      - name: Show the real error
+        if: failure()
+        shell: bash
+        run: |
+          grep -E "^e: " build.log | head -8 | sed 's/^/::error::/' || true
+          grep -A4 "What went wrong" build.log | head -8 | sed 's/^/::error::/' || true
+
+      - name: Upload build log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: bass-booster-apk
+          path: app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
