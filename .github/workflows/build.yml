@@ -753,11 +753,6 @@ jobs:
           }
           EOF
 
-```
-
-## Part 3 (paste last, directly under Part 2)
-
-```yaml
       - name: Write service and receiver
         run: |
           cat > app/src/main/java/com/example/bassapp/Fx.kt <<'EOF'
